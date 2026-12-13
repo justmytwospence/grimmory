@@ -12,6 +12,8 @@
 package org.booklore.util.koreader;
 
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Bidirectional converter between EPUB CFI expressions and KOReader-style XPointer strings.
@@ -43,6 +45,14 @@ public class CfiConverter {
   private static final String XPOINTER_PREFIX = "/body/DocFragment[";
 
   private static final String XPOINTER_BODY_SUFFIX = "]/body";
+  private static final String INDEXED_TEXT_MARKER = "/text()[";
+  private static final String POSITIVE_DECIMAL = "0*[1-9][0-9]*";
+  private static final Pattern INDEXED_TEXT_SUFFIX =
+      Pattern.compile("/text\\(\\)\\[(" + POSITIVE_DECIMAL + ")]\\.([0-9]+)\\z");
+  private static final Pattern INDEXED_DOCUMENT_ROOT =
+      Pattern.compile("/body/DocFragment\\[(" + POSITIVE_DECIMAL + ")]/body(?=/|\\z)");
+  private static final Pattern INDEXED_PATH_SEGMENT =
+      Pattern.compile("([^\\[\\]]+)(?:\\[(" + POSITIVE_DECIMAL + ")])?");
 
   private final DocumentNavigator nav;
   private final int spineIdx;
@@ -91,6 +101,14 @@ public class CfiConverter {
    */
   public static String normalizeProgressXPointer(String xpointer) {
     if (xpointer == null) return null;
+
+    Matcher indexedText = INDEXED_TEXT_SUFFIX.matcher(xpointer);
+    if (indexedText.find()) {
+      return xpointer.substring(0, indexedText.start());
+    }
+    if (xpointer.contains(INDEXED_TEXT_MARKER)) {
+      return xpointer;
+    }
 
     // Remove "/text().N" suffix
     int textIdx = xpointer.indexOf("/text().");
@@ -146,19 +164,22 @@ public class CfiConverter {
    */
   public String xPointerToCfi(String startXPointer, String endXPointer) {
     XPointerParts startParts = decomposeXPointer(startXPointer);
-    List<CfiExpression.PathStep> startSteps = domToCfiSteps(startParts.element());
-    String startPath = CfiParser.formatContentPath(startSteps, startParts.textOffset());
+    String startPath = formatXPointerParts(startParts);
 
     if (endXPointer == null || endXPointer.isBlank()) {
       return wrapCfi(startPath);
     }
 
     XPointerParts endParts = decomposeXPointer(endXPointer);
-    List<CfiExpression.PathStep> endSteps = domToCfiSteps(endParts.element());
-    String endPath = CfiParser.formatContentPath(endSteps, endParts.textOffset());
+    String endPath = formatXPointerParts(endParts);
 
     if (startPath.equals(endPath)) {
       return wrapCfi(startPath);
+    }
+    if (startParts.textStep() != null || endParts.textStep() != null) {
+      String bodyPath = "/4";
+      return wrapCfi(bodyPath + "," + startPath.substring(bodyPath.length()) + ","
+          + endPath.substring(bodyPath.length()));
     }
     return wrapCfi(startPath + "," + endPath);
   }
@@ -224,6 +245,18 @@ public class CfiConverter {
    * located by interpreting the path segments against the document.
    */
   private XPointerParts decomposeXPointer(String xpointer) {
+    Matcher indexedText = INDEXED_TEXT_SUFFIX.matcher(xpointer);
+    if (indexedText.find()) {
+      int index = Integer.parseInt(indexedText.group(1));
+      int codePointOffset = Integer.parseInt(indexedText.group(2));
+      Object element = locateXPointerElement(xpointer.substring(0, indexedText.start()), true);
+      DocumentNavigator.TextPosition position = nav.resolveTextPosition(element, index, codePointOffset);
+      return new XPointerParts(element, position.step(), position.offset());
+    }
+    if (xpointer.contains(INDEXED_TEXT_MARKER)) {
+      throw new IllegalArgumentException("Invalid indexed text suffix: " + xpointer);
+    }
+
     Integer textOffset = null;
     String pathStr = xpointer;
 
@@ -234,11 +267,16 @@ public class CfiConverter {
       pathStr = xpointer.substring(0, textMarker);
     }
 
-    Object element = locateXPointerElement(pathStr);
-    if (element == null) {
-      throw new IllegalArgumentException("Cannot resolve XPointer path: " + pathStr);
+    Object element = locateXPointerElement(pathStr, false);
+    return new XPointerParts(element, null, textOffset);
+  }
+
+  private String formatXPointerParts(XPointerParts parts) {
+    List<CfiExpression.PathStep> steps = domToCfiSteps(parts.element());
+    if (parts.textStep() != null) {
+      steps.add(new CfiExpression.PathStep(parts.textStep(), null));
     }
-    return new XPointerParts(element, textOffset);
+    return CfiParser.formatContentPath(steps, parts.textOffset());
   }
 
   /**
@@ -247,15 +285,25 @@ public class CfiConverter {
    * <p>Expects format: {@code /body/DocFragment[N]/body/tag[idx]/tag[idx]/...}
    *
    * <p>KOReader's crengine uses global element counting for indexed segments (the last segment's
-   * index refers to the Nth occurrence of that tag anywhere in the body). For non-indexed segments
-   * and intermediate path components, hierarchical child traversal is used.
+   * index refers to the Nth occurrence of that tag anywhere in the body). Indexed text locators
+   * instead count same-tag siblings at every level.
    */
-  private Object locateXPointerElement(String path) {
-    int bodyStart = path.indexOf(XPOINTER_BODY_SUFFIX);
-    if (bodyStart < 0) {
-      throw new IllegalArgumentException("Invalid XPointer format (missing DocFragment): " + path);
+  private Object locateXPointerElement(String path, boolean indexedText) {
+    String elementPath;
+    if (indexedText) {
+      Matcher root = INDEXED_DOCUMENT_ROOT.matcher(path);
+      if (!root.lookingAt()) {
+        throw new IllegalArgumentException("Invalid indexed XPointer document root: " + path);
+      }
+      Integer.parseInt(root.group(1));
+      elementPath = path.substring(root.end());
+    } else {
+      int bodyStart = path.indexOf(XPOINTER_BODY_SUFFIX);
+      if (bodyStart < 0) {
+        throw new IllegalArgumentException("Invalid XPointer format (missing DocFragment): " + path);
+      }
+      elementPath = path.substring(bodyStart + XPOINTER_BODY_SUFFIX.length());
     }
-    String elementPath = path.substring(bodyStart + XPOINTER_BODY_SUFFIX.length());
 
     Object body = nav.getBody();
     if (body == null) {
@@ -263,6 +311,9 @@ public class CfiConverter {
     }
     if (elementPath.isEmpty()) {
       return body;
+    }
+    if (indexedText) {
+      return walkHierarchical(body, elementPath.substring(1).split("/", -1), true);
     }
 
     String[] segments =
@@ -290,14 +341,14 @@ public class CfiConverter {
               + ")");
     }
 
-    return walkHierarchical(body, segments);
+    return walkHierarchical(body, segments, false);
   }
 
   /** Walk segments as a child-by-child path through the DOM. */
-  private Object walkHierarchical(Object root, String[] segments) {
+  private Object walkHierarchical(Object root, String[] segments, boolean indexedText) {
     Object current = root;
     for (String seg : segments) {
-      TagRef ref = TagRef.parse(seg);
+      TagRef ref = indexedText ? TagRef.parseIndexedPathSegment(seg) : TagRef.parse(seg);
       int targetIdx = Math.max(ref.index, 0);
 
       int matchCount = 0;
@@ -352,7 +403,7 @@ public class CfiConverter {
 
     // Prepend /4 for the <body> step
     steps.addFirst(new CfiExpression.PathStep(4, null));
-    return Collections.unmodifiableList(steps);
+    return steps;
   }
 
   /**
@@ -455,13 +506,22 @@ public class CfiConverter {
 
   // -- Value types ------------------------------------------------------------
 
-  private record XPointerParts(Object element, Integer textOffset) {}
+  private record XPointerParts(Object element, Integer textStep, Integer textOffset) {}
 
   /**
    * Parsed tag reference from an XPointer segment, e.g. {@code "p[3]"} gives tag="p", index=2
    * (zero-based).
    */
   private record TagRef(String tag, int index) {
+
+    static TagRef parseIndexedPathSegment(String segment) {
+      Matcher matcher = INDEXED_PATH_SEGMENT.matcher(segment);
+      if (!matcher.matches()) {
+        throw new IllegalArgumentException("Invalid indexed XPointer path segment: " + segment);
+      }
+      String index = matcher.group(2);
+      return new TagRef(matcher.group(1), index == null ? -1 : Integer.parseInt(index) - 1);
+    }
 
     /** Parse a segment like "p[3]" or "div". Returns index = -1 for unindexed segments. */
     static TagRef parse(String segment) {

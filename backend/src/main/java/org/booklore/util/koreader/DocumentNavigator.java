@@ -26,6 +26,14 @@ public interface DocumentNavigator {
   Object getParent(Object element);
 
   /**
+   * Maps a one-based direct text node and its code-point offset to an odd CFI step and UTF-16
+   * offset. Throws {@link IllegalArgumentException} if the node or offset is out of bounds.
+   */
+  TextPosition resolveTextPosition(Object element, int oneBasedIndex, int codePointOffset);
+
+  record TextPosition(int step, int offset) {}
+
+  /**
    * Collects all text content from the element and its descendants, returning each text node's
    * content as a separate string in document order. Empty text nodes should be omitted.
    */

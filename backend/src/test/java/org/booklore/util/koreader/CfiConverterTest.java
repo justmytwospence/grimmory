@@ -198,6 +198,70 @@ class CfiConverterTest {
     }
 
     @Nested
+    class IndexedTextXPointerTests {
+
+        private static final String FIRST_PARAGRAPH = "/body/DocFragment[6]/body/section[1]/p[1]";
+        private static final String SECOND_PARAGRAPH = "/body/DocFragment[6]/body/section[2]/p[1]";
+        private final CfiConverter converter = new CfiConverter(new JsoupDocumentNavigator(Jsoup.parse("""
+                <body>
+                    <section><div></div><h1><a>Chapter title</a></h1><p>Other paragraph</p></section>
+                    <section><p>  <em>Nested text</em>é&amp;  𐐀tail<!-- note -->next</p></section>
+                </body>
+                """)), 5);
+
+        @Test
+        void indexedTextAtNestedHeadingStart() {
+            String xpointer = "/body/DocFragment[6]/body/section[1]/h1[1]/a[1]/text()[1].0";
+
+            assertEquals("epubcfi(/6/12!/4/2/4/2/1:0)", converter.xPointerToCfi(xpointer));
+        }
+
+        @Test
+        void indexedTextUsesDirectSiblingPathAndCountsWhitespaceButNotNestedText() {
+            assertEquals("epubcfi(/6/12!/4/4/2/1:2)", converter.xPointerToCfi(SECOND_PARAGRAPH + "/text()[1].2"));
+            assertEquals("epubcfi(/6/12!/4/4/2/3:6)", converter.xPointerToCfi(SECOND_PARAGRAPH + "/text()[2].5"));
+        }
+
+        @Test
+        void indexedTextAfterCommentSharesCfiSlotAndAddsPrecedingUtf16Length() {
+            assertEquals("epubcfi(/6/12!/4/4/2/3:10)", converter.xPointerToCfi(SECOND_PARAGRAPH + "/text()[3].0"));
+            assertEquals("epubcfi(/6/12!/4/4/2/3:14)", converter.xPointerToCfi(SECOND_PARAGRAPH + "/text()[3].4"));
+        }
+
+        @Test
+        void indexedTextRangeFormatsBothEnds() {
+            String cfi = converter.xPointerToCfi(FIRST_PARAGRAPH + "/text()[1].0", SECOND_PARAGRAPH + "/text()[2].5");
+
+            assertEquals("epubcfi(/6/12!/4,/2/6/1:0,/4/2/3:6)", cfi);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {
+                "/text()[0].0", "/text()[-1].0", "/text()[+1].0", "/text()[abc].0",
+                "/text()[2147483648].0", "/text()[4].0", "/text()[1].3", "/text()[2].10",
+                "/text()[1].-1", "/text()[1].+1", "/text()[1].", "/text()[1].2147483648",
+                "/text()[1].0/p[1]", "/text()[1].0/", "/text()[1].0.5", "/text()[1].0\n"
+        })
+        void malformedOrOutOfBoundsIndexedTextThrows(String suffix) {
+            assertThrows(IllegalArgumentException.class, () -> converter.xPointerToCfi(SECOND_PARAGRAPH + suffix));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"/section[3]/p[1]", "/section[2]/p[2]", "/section[0]/p[1]", "/section[2]/p[0]"})
+        void indexedTextRejectsMissingOrZeroIndexedAncestors(String path) {
+            String xpointer = "/body/DocFragment[6]/body" + path + "/text()[1].0";
+
+            assertThrows(IllegalArgumentException.class, () -> converter.xPointerToCfi(xpointer));
+        }
+
+        @Test
+        void unindexedTextAndElementOnlyPathsKeepLegacyGlobalLookup() {
+            assertEquals("epubcfi(/6/12!/4/2/6:5)", converter.xPointerToCfi(SECOND_PARAGRAPH + "/text().5"));
+            assertEquals("epubcfi(/6/12!/4/2/6)", converter.xPointerToCfi(SECOND_PARAGRAPH));
+        }
+    }
+
+    @Nested
     class CfiToXPointerTests {
 
         @Test
@@ -351,7 +415,8 @@ class CfiConverterTest {
         @CsvSource({
                 "/body/DocFragment[1]/body/text().0, /body/DocFragment[1]/body",
                 "/body/DocFragment[3]/body/section/div/p/text().100, /body/DocFragment[3]/body/section/div/p",
-                "/body/DocFragment[1]/body/div[2]/p[3]/text().5, /body/DocFragment[1]/body/div[2]/p[3]"
+                "/body/DocFragment[1]/body/div[2]/p[3]/text().5, /body/DocFragment[1]/body/div[2]/p[3]",
+                "/body/DocFragment[6]/body/section[2]/p[1]/text()[2].0, /body/DocFragment[6]/body/section[2]/p[1]"
         })
         void normalizeProgressXPointer_variousInputs(String input, String expected) {
             assertEquals(expected, CfiConverter.normalizeProgressXPointer(input));

@@ -65,6 +65,7 @@ class EpubCfiServiceTest {
                     <h1>Chapter 3</h1>
                     <p>Final chapter content here.</p>
                 </div>
+                <p>Start<em>Nested</em>After<!-- note -->Tail 𐐀 end</p>
             </body>
             </html>
             """;
@@ -295,6 +296,45 @@ class EpubCfiServiceTest {
             assertEquals("chapter1.xhtml", location.href());
             assertNotNull(location.contentSourceProgressPercent());
             assertTrue(location.contentSourceProgressPercent() > 30f);
+        }
+
+        @Test
+        void resolveCfiLocation_indexedTextRunsInSecondBodyChild() {
+            String path = "/body/DocFragment[3]/body/p[1]/text()";
+
+            assertChapter3SourcePosition(service.convertXPointerToCfi(testEpubFile, path + "[1].0"),
+                    CHAPTER3_CONTENT.indexOf("Start"));
+            assertChapter3SourcePosition(service.convertXPointerToCfi(testEpubFile, path + "[2].0"),
+                    CHAPTER3_CONTENT.indexOf("After"));
+        }
+
+        @Test
+        void resolveCfiLocation_coalescedTextSlotUsesTrackedPositionAfterComment() {
+            String path = "/body/DocFragment[3]/body/p[1]/text()";
+            int tailStart = CHAPTER3_CONTENT.indexOf("Tail");
+
+            assertChapter3SourcePosition(service.convertXPointerToCfi(testEpubFile, path + "[3].0"), tailStart);
+            assertChapter3SourcePosition(service.convertXPointerRangeToCfi(testEpubFile, path + "[1].0", path + "[3].6"),
+                    tailStart + "Tail 𐐀".length());
+        }
+
+        @Test
+        void resolveCfiLocation_unresolvableTextSlotFallsBackToLegacyOffset() {
+            assertChapter3SourcePosition("epubcfi(/6/6!/4/4/5:2)", CHAPTER3_CONTENT.indexOf("Start") + 2);
+        }
+
+        @Test
+        void resolveCfiLocation_elementOnlyBodyAndSecondBodyChild() {
+            assertChapter3SourcePosition("epubcfi(/6/6!/4)", CHAPTER3_CONTENT.indexOf("<body>"));
+            assertChapter3SourcePosition("epubcfi(/6/6!/4/4)", CHAPTER3_CONTENT.indexOf("<p>Start"));
+            assertChapter3SourcePosition("epubcfi(/6/6!/4/4:2)", CHAPTER3_CONTENT.indexOf("Start") + 2);
+        }
+
+        private void assertChapter3SourcePosition(String cfi, int sourceOffset) {
+            EpubCfiService.CfiLocation location = service.resolveCfiLocation(testEpubFile, cfi).orElseThrow();
+            assertEquals("chapter3.xhtml", location.href());
+            assertNotNull(location.contentSourceProgressPercent());
+            assertEquals(sourceOffset * 100f / CHAPTER3_CONTENT.length(), location.contentSourceProgressPercent(), 0.001f);
         }
 
         @Test
