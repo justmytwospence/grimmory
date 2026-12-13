@@ -51,6 +51,37 @@ public class JsoupDocumentNavigator implements DocumentNavigator {
     }
 
     @Override
+    public TextPosition resolveTextPosition(Object element, int oneBasedIndex, int codePointOffset) {
+        if (oneBasedIndex < 1 || codePointOffset < 0) {
+            throw new IllegalArgumentException("Invalid text node index or offset");
+        }
+
+        int step = 1;
+        int textNodeIndex = 0;
+        int slotOffset = 0;
+        for (Node child : ((Element) element).childNodes()) {
+            if (child instanceof Element) {
+                step += 2;
+                slotOffset = 0;
+            } else if (child instanceof TextNode textNode) {
+                String text = textNode.getWholeText();
+                if (text.isEmpty()) {
+                    continue;
+                }
+                if (++textNodeIndex == oneBasedIndex) {
+                    if (codePointOffset > text.codePointCount(0, text.length())) {
+                        throw new IllegalArgumentException("Offset outside text node: " + codePointOffset);
+                    }
+                    return new TextPosition(step, slotOffset + text.offsetByCodePoints(0, codePointOffset));
+                }
+                // Comments separate XPointer text nodes but not CFI character-data slots.
+                slotOffset += text.length();
+            }
+        }
+        throw new IllegalArgumentException("Text node not found: " + oneBasedIndex);
+    }
+
+    @Override
     public List<String> collectTextContent(Object element) {
         List<String> texts = new ArrayList<>();
         collectTexts((Node) element, texts);

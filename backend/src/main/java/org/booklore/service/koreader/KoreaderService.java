@@ -18,8 +18,10 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.Map;
+import java.util.Optional;
 
 @Slf4j
 @AllArgsConstructor
@@ -94,12 +96,12 @@ public class KoreaderService {
         UserBookProgressEntity userProgress = getOrCreateUserProgress(user, book);
         Float previousProgressPercent = userProgress.getKoreaderProgressPercent();
         ReadStatus previousReadStatus = userProgress.getReadStatus();
-        updateProgressData(userProgress, koProgress, book);
+        Optional<ConvertedEpub> convertedEpub = updateProgressData(userProgress, koProgress, book);
 
         progressRepository.save(userProgress);
 
         // Also save to file-level progress table (dual-write)
-        saveToFileProgress(user, book, userProgress);
+        saveToFileProgress(user, book, userProgress, convertedEpub);
 
         log.info("saveProgress: saved progress='{}' percentage={} for userId={} bookHash={}", koProgress.getProgress(), koProgress.getPercentage(), authDetails.getBookLoreUserId(), bookHash);
 
@@ -155,9 +157,14 @@ public class KoreaderService {
         }
     }
 
-    private void saveToFileProgress(BookLoreUserEntity user, BookEntity book, UserBookProgressEntity progress) {
+    private void saveToFileProgress(BookLoreUserEntity user, BookEntity book, UserBookProgressEntity progress,
+                                    Optional<ConvertedEpub> convertedEpub) {
         try {
             BookFileEntity primaryFile = book.getPrimaryBookFile();
+            if (primaryFile.getBookType() == BookFileType.EPUB && convertedEpub.isEmpty()) {
+                // A raw KoSync update must not make an unchanged EPUB bookmark appear newer.
+                return;
+            }
             UserBookFileProgressEntity fileProgress = fileProgressRepository
                     .findByUserIdAndBookFileId(user.getId(), primaryFile.getId())
                     .orElseGet(UserBookFileProgressEntity::new);
@@ -168,7 +175,15 @@ public class KoreaderService {
 
             // Map progress based on book type
             switch (primaryFile.getBookType()) {
-                case EPUB, FB2, MOBI, AZW3 -> {
+                case EPUB -> {
+                    ConvertedEpub converted = convertedEpub.orElseThrow();
+                    fileProgress.setPositionData(converted.cfi());
+                    fileProgress.setPositionHref(converted.location().map(EpubCfiService.CfiLocation::href).orElse(null));
+                    fileProgress.setProgressPercent(converted.percent());
+                    fileProgress.setContentSourceProgressPercent(converted.location()
+                            .map(EpubCfiService.CfiLocation::contentSourceProgressPercent).orElse(null));
+                }
+                case FB2, MOBI, AZW3 -> {
                     fileProgress.setPositionData(progress.getEpubProgress());
                     fileProgress.setPositionHref(progress.getEpubProgressHref());
                     fileProgress.setProgressPercent(progress.getEpubProgressPercent());
@@ -191,16 +206,18 @@ public class KoreaderService {
         }
     }
 
-    private void updateProgressData(UserBookProgressEntity userProgress, KoreaderProgress koProgress, BookEntity book) {
+    private Optional<ConvertedEpub> updateProgressData(UserBookProgressEntity userProgress, KoreaderProgress koProgress, BookEntity book) {
         userProgress.setKoreaderProgress(koProgress.getProgress());
         userProgress.setKoreaderProgressPercent(koProgress.getPercentage());
         userProgress.setKoreaderDevice(koProgress.getDevice());
         userProgress.setKoreaderDeviceId(koProgress.getDevice_id());
         userProgress.setKoreaderLastSyncTime(Instant.now());
         userProgress.setLastReadTime(Instant.now());
+        Optional<ConvertedEpub> convertedEpub = Optional.empty();
         if (koProgress.getProgress() != null) {
             try {
-                String cfi = epubCfiService.convertXPointerToCfi(book.getFullFilePath(), koProgress.getProgress());
+                Path filePath = book.getFullFilePath();
+                String cfi = epubCfiService.convertXPointerToCfi(filePath, koProgress.getProgress());
 
                 float percent = koProgress.getPercentage() * 100f;
                 float rounded = BigDecimal
@@ -208,6 +225,12 @@ public class KoreaderService {
                         .setScale(1, RoundingMode.HALF_UP)
                         .floatValue();
 
+                BookFileEntity primaryFile = book.getPrimaryBookFile();
+                if (primaryFile != null && primaryFile.getBookType() == BookFileType.EPUB) {
+                    Optional<EpubCfiService.CfiLocation> location = epubCfiService.resolveCfiLocation(filePath, cfi);
+                    convertedEpub = Optional.of(new ConvertedEpub(cfi, rounded, location));
+                    userProgress.setEpubProgressHref(location.map(EpubCfiService.CfiLocation::href).orElse(null));
+                }
                 userProgress.setEpubProgress(cfi);
                 userProgress.setEpubProgressPercent(rounded);
 
@@ -218,6 +241,10 @@ public class KoreaderService {
         }
 
         updateReadStatus(userProgress, koProgress.getPercentage());
+        return convertedEpub;
+    }
+
+    private record ConvertedEpub(String cfi, float percent, Optional<EpubCfiService.CfiLocation> location) {
     }
 
     private void updateReadStatus(UserBookProgressEntity userProgress, Float progressFraction) {

@@ -12,6 +12,7 @@ import org.booklore.model.entity.BookFileEntity;
 import org.booklore.model.entity.BookLoreUserEntity;
 import org.booklore.model.entity.KoreaderUserEntity;
 import org.booklore.model.entity.LibraryPathEntity;
+import org.booklore.model.entity.UserBookFileProgressEntity;
 import org.booklore.model.entity.UserBookProgressEntity;
 import org.booklore.model.enums.BookFileType;
 import org.booklore.model.enums.ReadStatus;
@@ -388,6 +389,131 @@ class KoreaderServiceTest {
     }
 
     @Test
+    void saveProgress_withUnchangedPercent_refreshesBothEpubPositionsWithoutHardcoverUpdate() {
+        var book = epubBook(11L);
+        var progress = UserBookProgressEntity.builder()
+                .koreaderProgressPercent(0.14251f).readStatus(ReadStatus.READING)
+                .epubProgress("epubcfi(/6/2!/4/2)").epubProgressHref("cover.xhtml").epubProgressPercent(0f)
+                .build();
+        var fileProgress = UserBookFileProgressEntity.builder()
+                .positionData(progress.getEpubProgress()).positionHref("cover.xhtml")
+                .progressPercent(0f).contentSourceProgressPercent(90f).lastReadTime(Instant.EPOCH)
+                .build();
+        stubProgressUpload(book, progress, fileProgress);
+        String xpointer = "/body/DocFragment[4]/body/section[1]/h2[1]/text()[1].0";
+        String cfi = "epubcfi(/6/8!/4/2/2/1:0)";
+        Path path = book.getPrimaryBookFile().getFullFilePath();
+        when(epubCfiService.convertXPointerToCfi(path, xpointer)).thenReturn(cfi);
+        when(epubCfiService.resolveCfiLocation(path, cfi))
+                .thenReturn(Optional.of(new EpubCfiService.CfiLocation("text/chapter.xhtml", 6.25f)));
+
+        service.saveProgress("h", KoreaderProgress.builder().progress(xpointer).percentage(0.14251f).build());
+
+        var bookCaptor = ArgumentCaptor.forClass(UserBookProgressEntity.class);
+        var fileCaptor = ArgumentCaptor.forClass(UserBookFileProgressEntity.class);
+        verify(progressRepo).save(bookCaptor.capture());
+        verify(fileProgressRepo).save(fileCaptor.capture());
+        var savedBook = bookCaptor.getValue();
+        var savedFile = fileCaptor.getValue();
+        assertEquals(xpointer, savedBook.getKoreaderProgress());
+        assertEquals(0.14251f, savedBook.getKoreaderProgressPercent());
+        assertEquals(cfi, savedBook.getEpubProgress());
+        assertEquals("text/chapter.xhtml", savedBook.getEpubProgressHref());
+        assertEquals(14.3f, savedBook.getEpubProgressPercent());
+        assertEquals(book.getPrimaryBookFile(), savedFile.getBookFile());
+        assertEquals(cfi, savedFile.getPositionData());
+        assertEquals("text/chapter.xhtml", savedFile.getPositionHref());
+        assertEquals(14.3f, savedFile.getProgressPercent());
+        assertEquals(6.25f, savedFile.getContentSourceProgressPercent());
+        assertEquals(savedBook.getLastReadTime(), savedFile.getLastReadTime());
+        assertTrue(savedFile.getLastReadTime().isAfter(Instant.EPOCH));
+        verifyNoInteractions(hardcoverSyncService);
+    }
+
+    @Test
+    void saveProgress_whenEpubConversionFails_keepsExistingPositionsAndSavesRawProgress() {
+        var book = epubBook(11L);
+        var progress = UserBookProgressEntity.builder()
+                .koreaderProgressPercent(0.125f).readStatus(ReadStatus.READING)
+                .epubProgress("epubcfi(/6/2!/4/2/1:3)").epubProgressHref("text/prologue.xhtml").epubProgressPercent(12.5f)
+                .build();
+        var fileProgress = UserBookFileProgressEntity.builder()
+                .positionData("epubcfi(/6/4!/4/2/1:7)").positionHref("text/chapter.xhtml")
+                .progressPercent(20f).contentSourceProgressPercent(10f).lastReadTime(Instant.EPOCH)
+                .build();
+        stubProgressUpload(book, progress, fileProgress);
+        String xpointer = "/body/DocFragment[4]/body/p[1]/text()[2].5";
+        when(epubCfiService.convertXPointerToCfi(book.getFullFilePath(), xpointer))
+                .thenThrow(new IllegalArgumentException("Missing direct text node"));
+
+        service.saveProgress("h", KoreaderProgress.builder()
+                .progress(xpointer).percentage(0.25f).device("Reader").device_id("reader-1").build());
+
+        verify(progressRepo).save(progress);
+        assertEquals(xpointer, progress.getKoreaderProgress());
+        assertEquals(0.25f, progress.getKoreaderProgressPercent());
+        assertEquals("Reader", progress.getKoreaderDevice());
+        assertEquals("reader-1", progress.getKoreaderDeviceId());
+        assertNotNull(progress.getKoreaderLastSyncTime());
+        assertEquals("epubcfi(/6/2!/4/2/1:3)", progress.getEpubProgress());
+        assertEquals("text/prologue.xhtml", progress.getEpubProgressHref());
+        assertEquals(12.5f, progress.getEpubProgressPercent());
+        assertEquals("epubcfi(/6/4!/4/2/1:7)", fileProgress.getPositionData());
+        assertEquals("text/chapter.xhtml", fileProgress.getPositionHref());
+        assertEquals(20f, fileProgress.getProgressPercent());
+        assertEquals(10f, fileProgress.getContentSourceProgressPercent());
+        assertEquals(Instant.EPOCH, fileProgress.getLastReadTime());
+        verify(fileProgressRepo, never()).save(any());
+        verify(hardcoverSyncService).syncProgressToHardcover(11L, 25f, 42L);
+        verifyNoMoreInteractions(hardcoverSyncService);
+    }
+
+    @Test
+    void saveProgress_whenCfiHasNoChapterLocation_clearsStaleChapterFields() {
+        var book = epubBook(11L);
+        var progress = UserBookProgressEntity.builder().epubProgressHref("cover.xhtml").build();
+        var fileProgress = UserBookFileProgressEntity.builder()
+                .positionHref("cover.xhtml").contentSourceProgressPercent(90f).build();
+        stubProgressUpload(book, progress, fileProgress);
+        String xpointer = "/body/DocFragment[4]/body/p[1]/text().5";
+        String cfi = "epubcfi(/6/8!/4/2:5)";
+        Path path = book.getFullFilePath();
+        when(epubCfiService.convertXPointerToCfi(path, xpointer)).thenReturn(cfi);
+        when(epubCfiService.resolveCfiLocation(path, cfi)).thenReturn(Optional.empty());
+
+        service.saveProgress("h", KoreaderProgress.builder().progress(xpointer).percentage(0.5f).build());
+
+        verify(progressRepo).save(progress);
+        verify(fileProgressRepo).save(fileProgress);
+        assertEquals(cfi, progress.getEpubProgress());
+        assertEquals(50f, progress.getEpubProgressPercent());
+        assertNull(progress.getEpubProgressHref());
+        assertEquals(cfi, fileProgress.getPositionData());
+        assertEquals(50f, fileProgress.getProgressPercent());
+        assertNull(fileProgress.getPositionHref());
+        assertNull(fileProgress.getContentSourceProgressPercent());
+    }
+
+    @Test
+    void saveProgress_forPdf_keepsLegacyFileProgressMapping() {
+        var book = bookWithPrimaryFile(11L, BookFileType.PDF);
+        var progress = UserBookProgressEntity.builder().pdfProgress(5).pdfProgressPercent(20f).build();
+        var fileProgress = new UserBookFileProgressEntity();
+        stubProgressUpload(book, progress, fileProgress);
+        when(epubCfiService.convertXPointerToCfi(book.getFullFilePath(), "5"))
+                .thenThrow(new IllegalArgumentException("Not an EPUB XPointer"));
+
+        service.saveProgress("h", KoreaderProgress.builder().progress("5").percentage(0.2f).build());
+
+        verify(progressRepo).save(progress);
+        verify(fileProgressRepo).save(fileProgress);
+        assertEquals("5", progress.getKoreaderProgress());
+        assertEquals("5", fileProgress.getPositionData());
+        assertEquals(20f, fileProgress.getProgressPercent());
+        assertEquals(progress.getLastReadTime(), fileProgress.getLastReadTime());
+    }
+
+    @Test
     void saveProgress_syncDisabled() {
         when(details.isSyncEnabled()).thenReturn(false);
         var dto = KoreaderProgress.builder().document("h").build();
@@ -509,6 +635,15 @@ class KoreaderServiceTest {
         assertEquals(50.0f, (Float) method.invoke(service, 0.5f));
         assertEquals(100.0f, (Float) method.invoke(service, 1.0f));
         assertEquals(42.0f, (Float) method.invoke(service, 42.0f));
+    }
+
+    private void stubProgressUpload(BookEntity book, UserBookProgressEntity progress, UserBookFileProgressEntity fileProgress) {
+        when(details.isSyncEnabled()).thenReturn(true);
+        when(bookRepo.findByCurrentHash("h")).thenReturn(Optional.of(book));
+        when(userRepo.findById(42L)).thenReturn(Optional.of(user(42L)));
+        when(progressRepo.findByUserIdAndBookId(42L, book.getId())).thenReturn(Optional.of(progress));
+        when(fileProgressRepo.findByUserIdAndBookFileId(42L, book.getPrimaryBookFile().getId()))
+                .thenReturn(Optional.of(fileProgress));
     }
 
     private KoreaderUserEntity koreaderUser(boolean syncEnabled) {

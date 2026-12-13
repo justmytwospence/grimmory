@@ -8,6 +8,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
+import org.jsoup.nodes.Node;
 import org.jsoup.nodes.TextNode;
 import org.jsoup.parser.Parser;
 import org.springframework.stereotype.Service;
@@ -87,8 +88,8 @@ public class EpubCfiService {
         }
 
         try {
-            String normalizedCfi = normalizeContentDocumentCfi(cfi);
-            CfiExpression expression = CfiParser.parse(normalizedCfi);
+            // The source walker consumes the body step after selecting the point or range end.
+            CfiExpression expression = CfiParser.parse(cfi);
             int spineIndex = expression.spineIndex();
             String href = EpubContentReader.getSpineItemHref(epubFile, spineIndex);
             if (href == null || href.isBlank()) {
@@ -212,6 +213,13 @@ public class EpubCfiService {
         }
 
         if (textOffset != null) {
+            if (!targetSteps.isEmpty() && !targetSteps.getLast().targetsElement()) {
+                Integer slotSourceOffset = resolveTextSlotSourcePosition(element, targetSteps.getLast().position(), textOffset);
+                if (slotSourceOffset != null) {
+                    return slotSourceOffset;
+                }
+            }
+
             Integer textSourceOffset = resolveTextOffsetSourcePosition(element, textOffset);
             if (textSourceOffset != null) {
                 return textSourceOffset;
@@ -246,6 +254,36 @@ public class EpubCfiService {
         }
 
         return current;
+    }
+
+    private Integer resolveTextSlotSourcePosition(Element element, int textStep, int offset) {
+        if (offset < 0) {
+            return null;
+        }
+
+        int step = 1;
+        Integer endOfSlot = null;
+        for (Node child : element.childNodes()) {
+            if (child instanceof Element) {
+                step += 2;
+                if (step > textStep) {
+                    break;
+                }
+            } else if (step == textStep && child instanceof TextNode textNode) {
+                int length = textNode.getWholeText().length();
+                if (length == 0) {
+                    continue;
+                }
+                var range = textNode.sourceRange();
+                if (offset < length) {
+                    return range.isTracked() ? range.startPos() + offset : null;
+                }
+                offset -= length;
+                // If the slot continues after a comment, prefer the next text node at the boundary.
+                endOfSlot = offset == 0 && range.isTracked() ? range.endPos() : null;
+            }
+        }
+        return endOfSlot;
     }
 
     private Integer resolveTextOffsetSourcePosition(Element element, int cfiOffset) {
