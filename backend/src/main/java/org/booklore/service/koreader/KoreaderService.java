@@ -105,7 +105,10 @@ public class KoreaderService {
 
         // Sync progress to Hardcover asynchronously (if enabled for this user)
         // But only if the progress percentage has changed from last time, or the read status has changed
-        if (koProgress.getPercentage() != null && (!koProgress.getPercentage().equals(previousProgressPercent)
+        // An unread book (barely opened) is skipped so it does not land on Hardcover's "Currently Reading" shelf.
+        if (koProgress.getPercentage() != null
+                && userProgress.getReadStatus() != ReadStatus.UNREAD
+                && (!koProgress.getPercentage().equals(previousProgressPercent)
                 || userProgress.getReadStatus() != previousReadStatus)) {
             Float progressPercent = normalizeProgressPercent(koProgress.getPercentage());
             hardcoverSyncService.syncProgressToHardcover(book.getId(), progressPercent, authDetails.getBookLoreUserId());
