@@ -1113,6 +1113,75 @@ class KoboReadingStateServiceTest {
     }
 
     @Test
+    @DisplayName("Should keep a book unread and skip Hardcover when Kobo reports ReadyToRead with a stale bookmark")
+    void testSyncKoboProgress_readyToReadWithBookmark_staysUnreadAndSkipsHardcover() {
+        String entitlementId = "100";
+
+        UserBookProgressEntity existingProgress = new UserBookProgressEntity();
+        existingProgress.setUser(testUserEntity);
+        existingProgress.setBook(testBook);
+        existingProgress.setReadStatus(ReadStatus.UNREAD);
+
+        KoboReadingState readingState = KoboReadingState.builder()
+                .entitlementId(entitlementId)
+                .currentBookmark(KoboReadingState.CurrentBookmark.builder()
+                        .progressPercent(4)
+                        .build())
+                .statusInfo(KoboReadingState.StatusInfo.builder()
+                        .status(KoboReadStatus.READY_TO_READ)
+                        .build())
+                .build();
+
+        KoboReadingStateEntity entity = new KoboReadingStateEntity();
+        when(mapper.toEntity(any())).thenReturn(entity);
+        when(mapper.toDto(any(KoboReadingStateEntity.class))).thenReturn(readingState);
+        when(repository.findByEntitlementIdAndUserId(entitlementId, 1L)).thenReturn(Optional.empty());
+        when(repository.save(any())).thenReturn(entity);
+        when(bookRepository.findById(100L)).thenReturn(Optional.of(testBook));
+        when(userRepository.findById(1L)).thenReturn(Optional.of(testUserEntity));
+        when(progressRepository.findByUserIdAndBookId(1L, 100L)).thenReturn(Optional.of(existingProgress));
+
+        ArgumentCaptor<UserBookProgressEntity> captor = ArgumentCaptor.forClass(UserBookProgressEntity.class);
+        when(progressRepository.save(captor.capture())).thenReturn(existingProgress);
+
+        service.saveReadingState(List.of(readingState));
+
+        assertEquals(ReadStatus.UNREAD, captor.getValue().getReadStatus());
+        verify(koreaderService).syncProgressToKoreader(eq(100L), eq(4f), eq(1L));
+        verify(hardcoverSyncService, never()).syncProgressToHardcover(any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("Should skip Hardcover sync when a book is opened but not started")
+    void testSyncKoboProgress_zeroProgress_skipsHardcover() {
+        String entitlementId = "100";
+
+        KoboReadingState readingState = KoboReadingState.builder()
+                .entitlementId(entitlementId)
+                .currentBookmark(KoboReadingState.CurrentBookmark.builder()
+                        .progressPercent(0)
+                        .build())
+                .statusInfo(KoboReadingState.StatusInfo.builder()
+                        .status(KoboReadStatus.READING)
+                        .build())
+                .build();
+
+        KoboReadingStateEntity entity = new KoboReadingStateEntity();
+        when(mapper.toEntity(any())).thenReturn(entity);
+        when(mapper.toDto(any(KoboReadingStateEntity.class))).thenReturn(readingState);
+        when(repository.findByEntitlementIdAndUserId(entitlementId, 1L)).thenReturn(Optional.empty());
+        when(repository.save(any())).thenReturn(entity);
+        when(bookRepository.findById(100L)).thenReturn(Optional.of(testBook));
+        when(userRepository.findById(1L)).thenReturn(Optional.of(testUserEntity));
+        when(progressRepository.findByUserIdAndBookId(1L, 100L)).thenReturn(Optional.empty());
+        when(progressRepository.save(any())).thenReturn(new UserBookProgressEntity());
+
+        service.saveReadingState(List.of(readingState));
+
+        verify(hardcoverSyncService, never()).syncProgressToHardcover(any(), any(), any());
+    }
+
+    @Test
     @DisplayName("Should trigger Hardcover sync when progress changes")
     void testSyncKoboProgress_triggersHardcover() {
         String entitlementId = "100";

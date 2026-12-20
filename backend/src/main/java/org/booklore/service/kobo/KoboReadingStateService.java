@@ -14,6 +14,7 @@ import org.booklore.model.entity.BookLoreUserEntity;
 import org.booklore.model.entity.KoboReadingStateEntity;
 import org.booklore.model.entity.UserBookFileProgressEntity;
 import org.booklore.model.entity.UserBookProgressEntity;
+import org.booklore.model.enums.KoboReadStatus;
 import org.booklore.model.enums.ReadStatus;
 import org.booklore.repository.*;
 import org.booklore.service.hardcover.HardcoverSyncService;
@@ -238,7 +239,7 @@ public class KoboReadingStateService {
             }
 
             if (progress.getKoboProgressPercent() != null && !webReaderIsNewer) {
-                updateReadStatusFromKoboProgress(progress, effectiveBookmarkTime);
+                updateReadStatusFromKoboProgress(progress, effectiveBookmarkTime, koboStatus(readingState));
             }
 
             progressRepository.save(progress);
@@ -250,7 +251,11 @@ public class KoboReadingStateService {
                     && (!progress.getKoboProgressPercent().equals(previousKoboProgressPercent)
                     || progress.getReadStatus() != previousReadStatus)) {
                 koreaderService.syncProgressToKoreader(book.getId(), progress.getKoboProgressPercent(), userId);
-                hardcoverSyncService.syncProgressToHardcover(book.getId(), progress.getKoboProgressPercent(), userId);
+                // An unread book has no reading activity to report: syncing it would put it on Hardcover's
+                // "Currently Reading" shelf just because the device opened it or kept a stale bookmark.
+                if (progress.getReadStatus() != ReadStatus.UNREAD) {
+                    hardcoverSyncService.syncProgressToHardcover(book.getId(), progress.getKoboProgressPercent(), userId);
+                }
             }
         } catch (NumberFormatException e) {
             log.warn("Invalid entitlement ID format: {}", readingState.getEntitlementId());
@@ -522,14 +527,22 @@ public class KoboReadingStateService {
         return value == null || value.trim().isEmpty() || "null".equalsIgnoreCase(value.trim());
     }
 
-    private void updateReadStatusFromKoboProgress(UserBookProgressEntity userProgress, Instant now) {
+    private KoboReadStatus koboStatus(KoboReadingState readingState) {
+        return readingState.getStatusInfo() != null ? readingState.getStatusInfo().getStatus() : null;
+    }
+
+    private void updateReadStatusFromKoboProgress(UserBookProgressEntity userProgress, Instant now, KoboReadStatus koboStatus) {
         if (shouldPreserveCurrentStatus(userProgress, now)) {
             return;
         }
 
         double koboProgressPercent = userProgress.getKoboProgressPercent();
 
-        ReadStatus derivedStatus = deriveStatusFromProgress(koboProgressPercent);
+        // The device's own status wins over a leftover bookmark: a book marked unread on the Kobo
+        // keeps its last position, which must not turn it back into "reading".
+        ReadStatus derivedStatus = koboStatus == KoboReadStatus.READY_TO_READ
+                ? ReadStatus.UNREAD
+                : deriveStatusFromProgress(koboProgressPercent);
         userProgress.setReadStatus(derivedStatus);
 
         if (derivedStatus == ReadStatus.READ && userProgress.getDateFinished() == null) {

@@ -460,6 +460,42 @@ class KoreaderServiceTest {
     }
 
     @Test
+    void saveProgress_unreadBook_noHardcoverUpdate() {
+        when(details.isSyncEnabled()).thenReturn(true);
+        var book = new BookEntity();
+        book.setId(8L);
+        when(bookRepo.findByCurrentHash("h")).thenReturn(Optional.of(book));
+        var user = new BookLoreUserEntity();
+        user.setId(42L);
+        when(userRepo.findById(42L)).thenReturn(Optional.of(user));
+        when(progressRepo.findByUserIdAndBookId(42L, 8L)).thenReturn(Optional.of(new UserBookProgressEntity()));
+
+        var dto = KoreaderProgress.builder()
+                .document("h").progress("y").percentage(0.001F).device("d").device_id("id").build();
+        service.saveProgress("h", dto);
+
+        verify(hardcoverSyncService, never()).syncProgressToHardcover(any(), any(), any());
+    }
+
+    @Test
+    void saveProgress_readingBook_syncsHardcover() {
+        when(details.isSyncEnabled()).thenReturn(true);
+        var book = new BookEntity();
+        book.setId(8L);
+        when(bookRepo.findByCurrentHash("h")).thenReturn(Optional.of(book));
+        var user = new BookLoreUserEntity();
+        user.setId(42L);
+        when(userRepo.findById(42L)).thenReturn(Optional.of(user));
+        when(progressRepo.findByUserIdAndBookId(42L, 8L)).thenReturn(Optional.of(new UserBookProgressEntity()));
+
+        var dto = KoreaderProgress.builder()
+                .document("h").progress("y").percentage(0.4F).device("d").device_id("id").build();
+        service.saveProgress("h", dto);
+
+        verify(hardcoverSyncService).syncProgressToHardcover(eq(8L), any(), eq(42L));
+    }
+
+    @Test
     void saveProgress_syncDisabled() {
         when(details.isSyncEnabled()).thenReturn(false);
         var dto = KoreaderProgress.builder().document("h").build();
